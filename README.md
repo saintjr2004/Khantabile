@@ -8,14 +8,16 @@ It works in both offline and online matches and, in my testing, has been verifie
 
 1. Install [Python](https://www.python.org/downloads/windows/) 3.10 or newer. Keep the Python launcher (`py`) enabled during installation.
 2. Download [FluidSynth](https://github.com/FluidSynth/fluidsynth/releases) and extract it to `C:\FluidSynth`. Make sure its DLLs are in `C:\FluidSynth\bin`. This plug-in is to allow for proper music preview. If FluidSynth is installed elsewhere, set the `HFTF_FLUIDSYNTH_DIR` environment variable to its `bin` folder.
-3. Open the Command Prompt and run:
+3. **Ensure that the Python architecture and FluidSynth architecture are identical.** If you installed 64-bit Python, you should install 64-bit FluidSynth.
+4. Install the numpy and pyfluidsynth packages by opening the Command Prompt and run these two commands:
 
 	```bat
+ 	py -m pip install numpy
 	py -m pip install pyfluidsynth
 	```
-
-4. Extract Khantabile and run `khantabile.bat`.
-5. When prompted, select your own `jojobanr1.zip` ROM and an HFTF SoundFont. (Obtaining an HFTF SoundFont is covered in the next section)
+You can also directly install these two packages from the [Python Package Index](https://pypi.org/).
+5. Extract Khantabile and run `khantabile.bat`.
+6. When prompted, select your own `jojobanr1.zip` ROM and an HFTF SoundFont. (Obtaining an HFTF SoundFont is covered in the next section)
 
 ## Getting the HFTF SoundFont
 
