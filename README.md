@@ -16,6 +16,7 @@ It works in both offline and online matches and, in my testing, has been verifie
 	py -m pip install pyfluidsynth
 	```
 You can also directly install these two packages from the [Python Package Index](https://pypi.org/).
+
 5. Extract Khantabile and run `khantabile.bat`.
 6. When prompted, select your own `jojobanr1.zip` ROM and an HFTF SoundFont. (Obtaining an HFTF SoundFont is covered in the next section)
 
