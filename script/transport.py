@@ -1,0 +1,240 @@
+# Khantabile by jay_ts
+# Sound Preview Timing and Looping
+
+from bisect import bisect_right
+
+
+# ----------------------------------------------------
+# Tempo and Timing
+# ----------------------------------------------------
+BPM_FACTOR = 59.599491 * 60 / (256 * 48)
+DEFAULT_BPM = 120.
+
+def tempo_events(timelines):
+	return sorted(((tick, e.value) for t in sorted(timelines)
+		for tick, e in timelines[t][1] if e.raw[0] == 0xc1 and e.value), key=lambda item: item[0])
+
+def resolve_tempos(tempos):
+	# last C1 at a tick wins the interaction
+	by_tick = {}
+	for tick, value in sorted(tempos, key=lambda item: item[0]):
+		if value:
+			by_tick[tick] = value
+	return list(by_tick.items())
+
+def initial_bpm(tempos):
+	return dict(resolve_tempos(tempos)).get(0, DEFAULT_BPM / BPM_FACTOR) * BPM_FACTOR
+
+class TempoMap:
+	def __init__(self, tempos):
+		self.ticks = [0]
+		self.times = [0.0]
+		self.rates = [500 / 48]
+		for tick, value in resolve_tempos(tempos):
+			elapsed = self.ms(tick)
+			self.ticks.append(tick)
+			self.times.append(elapsed)
+			self.rates.append(256000 / (value * 59.599491))
+
+	def ms(self, tick):
+		i = max(0, bisect_right(self.ticks, tick) - 1)
+		return self.times[i] + (tick - self.ticks[i]) * self.rates[i]
+
+	def tick(self, ms):
+		i = max(0, bisect_right(self.times, ms) - 1)
+		return self.ticks[i] + (ms - self.times[i]) / self.rates[i]
+
+
+# ----------------------------------------------------
+# Loop bounds
+# ----------------------------------------------------
+def loop_bounds(events):
+	# Return first infinite repeat boundary.
+	starts = {}
+	seen = {}
+
+	for tick, e in events:
+		op = e.raw[0]
+		seen.setdefault(e.offset, tick)
+
+		if 0xd0 <= op <= 0xd3:
+			starts[op - 0xd0] = tick
+		elif 0xd4 <= op <= 0xd7 and e.value == 0:
+			start = starts.get(op - 0xd4)
+			if start is not None and tick > start:
+				return start, tick
+		elif op == 0xce:
+			target = e.offset + len(e.raw) + (e.value if e.value < 32768 else e.value - 65536)
+			if target in seen and seen[target] < tick:
+				return seen[target], tick
+
+	return None
+
+
+# ----------------------------------------------------
+# Mixer state
+# ----------------------------------------------------
+
+# According to CPS2TrackV2, master starts at zero, secondary at 0x40.
+# CPS3 uses linear amplitude. Convert to the approximate squared MIDI gain law.
+DEFAULT_MIX = (0, 64, 64)
+
+def mix_events(events):
+	master, secondary, pan = DEFAULT_MIX
+	out = []
+
+	for tick, e in events:
+		op = e.raw[0]
+		if op == 0xc6:
+			master = e.value
+		elif op == 0xc8:
+			secondary = e.value
+		elif op == 0xc7:
+			pan = e.value
+		else:
+			continue
+
+		out.append((tick, (master, secondary, pan)))
+
+	return out
+
+def mix_at(events, tick):
+	state = DEFAULT_MIX
+	for t, v in events:
+		if t > tick:
+			break
+		state = v
+
+	return state
+
+def apply_mix(synth, channel, state):
+	# 7-bit controller is sufficient for FluidSynth preview
+	# but it's kinda inaccurate to hardware gain
+	from math import sqrt
+	master, secondary, pan = state
+	if hasattr(synth, 'cc'):
+		synth.cc(channel, 7, min(127, round(sqrt(master * secondary))))
+		synth.cc(channel, 10, max(0, min(127, pan)))
+
+
+# ----------------------------------------------------
+# Pitch and LFO
+# ----------------------------------------------------
+
+# CPSCommon.h lookup tables, from VGMTrans 1.3. Thanks!
+VIB_DEPTH_TABLE = (0x0, 0xC, 0xD, 0xE, 0xE, 0xF, 0x10, 0x11, 0x12, 0x12, 0x13, 0x14, 0x15,
+	0x16, 0x16, 0x17, 0x18, 0x19, 0x1A, 0x1C, 0x1D, 0x1F, 0x20, 0x22, 0x24, 0x25,
+	0x27, 0x29, 0x2A, 0x2C, 0x2D, 0x2F, 0x31, 0x32, 0x34, 0x38, 0x3B, 0x3E, 0x41,
+	0x45, 0x48, 0x4B, 0x4E, 0x52, 0x55, 0x58, 0x5B, 0x5F, 0x62, 0x65, 0x6A, 0x72,
+	0x7A, 0x82, 0x8A, 0x92, 0x9A, 0xA2, 0xAA, 0xB2, 0xBA, 0xC2, 0xCA, 0xD2,
+	0xDA, 0xE2, 0xEA, 0xF2, 0xFA, 0x104, 0x114, 0x124, 0x134, 0x144, 0x154,
+	0x164, 0x174, 0x184, 0x194, 0x1A4, 0x1B4, 0x1C4, 0x1D4, 0x1E4, 0x1F4, 0x208,
+	0x228, 0x248, 0x268, 0x288, 0x2A8, 0x2C8, 0x2E8, 0x308, 0x328, 0x348, 0x368,
+	0x388, 0x3A8, 0x3C8, 0x3E8, 0x410, 0x450, 0x490, 0x4D0, 0x510, 0x550, 0x590,
+	0x5D0, 0x610, 0x650, 0x690, 0x6D0, 0x710, 0x750, 0x790, 0x7D0, 0x828, 0x888,
+	0x8E8, 0x948, 0x9A8, 0xA08, 0xA68, 0xAC8, 0xB28, 0xB88, 0xBE8)
+LFO_RATE_TABLE = (0, 0x118, 0x126, 0x133, 0x142, 0x150, 0x15D, 0x16C, 0x179, 0x187, 0x196,
+	0x1A3, 0x1B1, 0x1C0, 0x1DB, 0x1F7, 0x213, 0x22F, 0x24B, 0x267, 0x283, 0x29F,
+	0x2BB, 0x2D7, 0x2F3, 0x30F, 0x32B, 0x347, 0x363, 0x37F, 0x3B7, 0x3EF, 0x427,
+	0x45F, 0x496, 0x4CF, 0x506, 0x53E, 0x576, 0x5AE, 0x5E6, 0x61E, 0x656, 0x68E,
+	0x6C6, 0x6FE, 0x76E, 0x7DE, 0x84D, 0x8BD, 0x92D, 0x99D, 0xA0D, 0xA7D,
+	0xAEC, 0xB5C, 0xBCC, 0xC3C, 0xCAC, 0xD1C, 0xD8C, 0xDFB, 0xEDB,
+	0xFBB, 0x109B, 0x117A, 0x125A, 0x133A, 0x141A, 0x14F9, 0x15D9, 0x16B9,
+	0x1799, 0x1878, 0x1958, 0x1A38, 0x1B17, 0x1BF7, 0x1DB6, 0x1F76, 0x2135,
+	0x22F5, 0x24B4, 0x2674, 0x2833, 0x29F3, 0x2BB2, 0x2D71, 0x2F31, 0x30F0,
+	0x32B0, 0x346F, 0x362F, 0x37EE, 0x3B6D, 0x3EEC, 0x426B, 0x45EA, 0x4969,
+	0x4CE8, 0x5066, 0x53E5, 0x5764, 0x5AE3, 0x5E62, 0x61E1, 0x6550, 0x68DE,
+	0x6C5E, 0x6FDC, 0x76DA, 0x7DD8, 0x84D6, 0x8BD3, 0x92D1, 0x99CF, 0xA0CD,
+	0xA7CB, 0xAEC8, 0xB5C6, 0xBCC4, 0xC3C2, 0xCABF, 0xD1BD, 0xD8BB,
+	0xDFB9, 0xEDB4, 0xFBB0)
+
+# CPSCommon.h tremolo depth table, from VGMTrans 1.3, Thanks!
+TREMOLO_DEPTH_TABLE = (
+	0, 0x1B9, 0x2B5, 0x3B1, 0x4AD, 0x5A9, 0x6A5, 0x7A1, 0x89D, 0x999, 0xA95,
+	0xB91, 0xC8D, 0xD89, 0xE85, 0xF81, 0x107D, 0x1179, 0x1275, 0x1371,
+	0x146D, 0x1569, 0x1665, 0x1761, 0x185D, 0x1959, 0x1A55, 0x1B51, 0x1C4D,
+	0x1D49, 0x1E45, 0x1F41, 0x203D, 0x2139, 0x2235, 0x2331, 0x242D, 0x2529,
+	0x2625, 0x2721, 0x281D, 0x2919, 0x2A15, 0x2B11, 0x2C0D, 0x2D09, 0x2E05,
+	0x2F01, 0x2FFD, 0x30F9, 0x31F5, 0x32F1, 0x33ED, 0x34E9, 0x35E5, 0x36E1,
+	0x37DD, 0x38D9, 0x39D5, 0x3AD1, 0x3BCD, 0x3CC9, 0x3DC5, 0x3EC1, 0x40FD,
+	0x42F9, 0x44F5, 0x46F1, 0x48ED, 0x4AE9, 0x4CE5, 0x4EE1, 0x50DD, 0x52D9,
+	0x54D5, 0x56D1, 0x58CD, 0x5AC9, 0x5CC5, 0x5EC1, 0x60BD, 0x62B9, 0x64B5,
+	0x66B1, 0x68AD, 0x6AA9, 0x6CA5, 0x6EA1, 0x709D, 0x7299, 0x7495, 0x7691,
+	0x788D, 0x7A89, 0x7C85, 0x7E81, 0x827D, 0x8679, 0x8A75, 0x8E71, 0x926D,
+	0x9669, 0x9A65, 0x9E61, 0xA25D, 0xA659, 0xAA55, 0xAE51, 0xB24D,
+	0xB649, 0xBA45, 0xBE41, 0xC23D, 0xC639, 0xCA35, 0xCE31, 0xD22D,
+	0xD629, 0xDA25, 0xDE21, 0xE21D, 0xE619, 0xEA15, 0xEE11, 0xF20D,
+	0xF609, 0xFA05, 0xFE01)
+
+class PitchMap:
+
+	"""
+    Time-based triangular LFO, combined with signed native pitch bend.
+    Phase is measured in quarter cycles. It runs independently of tempo.
+    """
+	
+	def __init__(self, events, clock):
+		self.times = [0.0]
+		self.states = [(0., 0, 0, 0., 0, 0.)]
+		phase = 0.
+		rate = depth = tremolo = 0
+		bend = fine = 0.
+		last = 0.
+
+		for tick, e in events:
+			op = e.raw[0]
+			if op not in (0xc3, 0xc5, 0xe0, 0xe1, 0xe2, 0xe7):
+				continue
+
+			ms = clock.ms(tick)
+			phase = (phase + (ms - last) * rate * 59.599491 / (1000 * 65536)) % 4
+			last = ms
+			v = e.raw[1]
+
+			if op == 0xc3:
+				bend = (v if v < 128 else v - 256) * 1200 / 128
+			elif op == 0xc5:
+				depth = VIB_DEPTH_TABLE[min(v, 127)]
+			elif op == 0xe1:
+				rate = LFO_RATE_TABLE[min(v, 127)]
+			elif op == 0xe2:
+				tremolo = TREMOLO_DEPTH_TABLE[min(v, 127)]
+			elif op == 0xe7:
+				fine = ((v if v < 128 else v - 256) - 64) * 100 / 64
+			elif op == 0xe0 and v == 1:
+				phase = 0.
+
+			self.times.append(ms)
+			self.states.append((phase, rate, depth, bend, tremolo, fine))
+
+	def values(self, ms):
+		i = max(0, bisect_right(self.times, ms) - 1)
+		phase, rate, depth, bend, tremolo, fine = self.states[i]
+		q = (phase + max(0, ms - self.times[i]) * rate * 59.599491 / (1000 * 65536)) % 4
+		triangle = q if q < 1 else 2 - q if q < 3 else q - 4
+		return bend + fine + triangle * depth * 100 / 256, max(0., 1 - tremolo * abs(triangle) / 65536)
+
+	def cents(self, ms):
+		return self.values(ms)[0]
+
+	def expression(self, ms):
+		return round(127 * self.values(ms)[1] ** .5)
+
+	def apply(self, synth, channel, ms, initialize=False):
+		apply_pitch(synth, channel, self.cents(ms), initialize)
+		if hasattr(synth, "cc"):
+			synth.cc(channel, 11, self.expression(ms))
+
+PITCH_RANGE = 24
+
+def apply_pitch(synth, channel, cents, initialize=False):
+	if not hasattr(synth, 'pitch_bend'):
+		return
+	if initialize:
+		if hasattr(synth, 'pitch_wheel_sens'):
+			synth.pitch_wheel_sens(channel, PITCH_RANGE)
+		elif hasattr(synth, 'cc'):
+			for cc, v in ((101, 0), (100, 0), (6, PITCH_RANGE), (38, 0), (101, 127), (100, 127)):
+				synth.cc(channel, cc, v)
+
+	synth.pitch_bend(channel, max(-8192, min(8191, round(cents / (PITCH_RANGE * 100) * 8192))))
