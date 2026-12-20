@@ -328,7 +328,7 @@ class Editor:
 			label='About',
 			command=lambda: messagebox.showinfo(
 				'About',
-				'Khantabile by jay_ts\nVersion: 1.0\nCheck the GitHub for updates and stuff.\nhttps://github.com/saintjr2004/Khantabile',
+				'Khantabile by jay_ts\nVersion: 1.1\nCheck the GitHub for updates and stuff.\nhttps://github.com/saintjr2004/Khantabile',
 				parent=self.root,
 			),
 		)
