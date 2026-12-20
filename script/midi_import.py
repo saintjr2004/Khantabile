@@ -5,6 +5,7 @@
 from collections import Counter, defaultdict, deque
 from dataclasses import dataclass, replace
 from pathlib import Path
+import heapq
 import struct
 
 from core import PPQN, Sequence
@@ -105,7 +106,7 @@ def parse_midi(data):
 		pos += 8
 		limit = pos + size
 		if limit > len(data):
-			raise ValueError('Oops. runcated MIDI track.')
+			raise ValueError('Oops. Truncated MIDI track.')
 
 		def byte():
 			nonlocal pos
@@ -319,35 +320,138 @@ def parse_midi(data):
 	return MidiSong(parts, tempos, controls, end, ppqn, notices)
 
 
-def voices(part, mode):
-	# split chords across free channels or keep a single melody
-	out = []
-	dropped = shortened = 0
-	for n in part.notes:
-		if mode == 'simplify':
-			if not out:
-				out.append([])
-			voice = out[0]
-			if voice and voice[-1].tick == n.tick:
-				dropped += 1
-				continue
-			if voice and voice[-1].end > n.tick:
-				voice[-1] = replace(voice[-1], end=n.tick)
-				shortened += 1
-			voice.append(n)
-		else:
-			voice = next((v for v in out if v[-1].end <= n.tick), None)
-			if voice is None:
-				voice = []
-				out.append(voice)
-			voice.append(n)
-			# we don't gotta allocate more voices than the UI can ever import
-			if len(out) > MAX_TRACKS:
-				raise ValueError(f'Oops. {part.label} alone needs more than {MAX_TRACKS} voices. Simplify or skip it.')
+@dataclass(frozen=True)
+class MappedNote:
+	note: MidiNote
+	part: Part
+	mapping: Mapping
 
-	if mode == 'strict' and len(out) > 1:
-		raise ValueError(f'Oops. Non-monophonic MIDI part: {part.label} (channel {part.channel + 1}). Choose split or simplify.')
-	return out, dropped, shortened
+
+def mapped_channels(song, mappings):
+	# mapping rows arent separate voices
+	channels = defaultdict(list)
+	for part, mapping in zip(song.parts, mappings):
+		if mapping is not None:
+			channels[part.channel].extend(MappedNote(n, part, mapping) for n in part.notes)
+
+	return {ch: sorted(ns, key=lambda x: (x.note.tick, -x.note.pitch, x.note.end))
+		for ch, ns in sorted(channels.items())}
+
+
+def peak_voices(notes):
+	# an ending note frees its channel at the next onset
+	ends = []
+	peak = 0
+	for item in notes:
+		n = item.note
+		while ends and ends[0] <= n.tick:
+			heapq.heappop(ends)
+		heapq.heappush(ends, n.end)
+		peak = max(peak, len(ends))
+
+	return peak
+
+
+def channel_requirements(song, mappings):
+	return {ch: peak_voices(ns) for ch, ns in mapped_channels(song, mappings).items()}
+
+
+def plan_voices(song, mappings, mode):
+	channels = mapped_channels(song, mappings)
+	requirements = {ch: peak_voices(ns) for ch, ns in channels.items()}
+	if not channels:
+		raise ValueError('Oops. Select at least one MIDI part to import.')
+	if mode == 'strict':
+		overlaps = [str(ch + 1) for ch, count in requirements.items() if count > 1]
+		if overlaps:
+			raise ValueError('Oops. Non-monophonic MIDI channel(s): ' + ', '.join(overlaps) + '. Choose split or simplify.')
+
+	total = len(channels) if mode == 'simplify' else sum(requirements.values())
+	# we don't gotta allocate more voices than the UI can ever import
+	if total > MAX_TRACKS:
+		raise ValueError(f'Oops. Import requires {total} native tracks (max {MAX_TRACKS}). Skip parts or choose simplify.')
+
+	planned = []
+	dropped = shortened = 0
+
+	for ch, ns in channels.items():
+		voices = []
+		if mode == 'simplify':
+			voice = []
+			for item in ns:
+				n = item.note
+				if voice and voice[-1].note.tick == n.tick:
+					dropped += 1
+					continue
+				if voice and voice[-1].note.end > n.tick:
+					last = voice[-1]
+					voice[-1] = replace(last, note=replace(last.note, end=n.tick))
+					shortened += 1
+				voice.append(item)
+			voices.append(voice)
+		else:
+			for item in ns:
+				free = [v for v in voices if v[-1].note.end <= item.note.tick]
+				if free:
+					# same instrument first so we dont switch for no reason
+					voice = min(free, key=lambda v: (v[-1].mapping.instrument != item.mapping.instrument,
+						v[-1].mapping.volume != item.mapping.volume))
+				else:
+					voice = []
+					voices.append(voice)
+				voice.append(item)
+
+		planned.extend((ch, voice) for voice in voices)
+
+	return planned, dropped, shortened
+
+
+def voice_records(song, ch, notes):
+	# program changes happen just before the note using the new instrument
+	mapping = notes[0].mapping
+	instrument = mapping.instrument
+	records = [Record(0, bytes((0xc2, 0))), Record(0, bytes((0xc4, instrument)))]
+
+	state = {(0, 0xc6): 100, (0, 0xc7): 64, (0, 0xc8): 127}
+	state.update(song.controls.get(ch, {}))
+	controls = defaultdict(dict)
+	for (tick, op), value in state.items():
+		controls[tick][op] = value
+
+	onsets = {item.note.tick: item for item in notes}
+	previous = {}
+	volume = 100
+	for tick in sorted(controls.keys() | onsets.keys()):
+		item = onsets.get(tick)
+		if item is not None:
+			mapping = item.mapping
+			if mapping.instrument != instrument:
+				instrument = mapping.instrument
+				records.append(Record(tick, bytes((0xc4, instrument))))
+
+		# keep the midi volume separate from this instrument's volume multiplier
+		changes = dict(controls.get(tick, {}))
+		volume = changes.pop(0xc6, volume)
+		changes[0xc6] = min(127, round(volume * mapping.volume / 100))
+		for op, value in sorted(changes.items()):
+			if previous.get(op) != value:
+				records.append(Record(tick, bytes((op, value))))
+				previous[op] = value
+
+		if item is None:
+			continue
+
+		n = item.note
+		pitch = n.pitch + mapping.pitch_shift
+		if not 0 <= pitch <= 127:
+			raise ValueError(f'Oops. A pitch shift from {item.part.label} puts a note outside 0-127.')
+		if n.end - n.tick > 65535:
+			raise ValueError(f'Oops. A note from {item.part.label} is longer than 65,535 native ticks.')
+		velocity = min(63, max(0 if mapping.velocity == 0 else 1,
+			round(n.velocity * 63 / 127 * mapping.velocity / 100)))
+		records.append(Record(tick, bytes((0x80 | velocity,)), pitch, n.end - n.tick))
+
+	return records
 
 
 def convert_midi(song, mappings, mode='split', loop=False, header=0):
@@ -356,7 +460,6 @@ def convert_midi(song, mappings, mode='split', loop=False, header=0):
 	if not 0 <= header < 128:
 		raise ValueError('Oops. Invalid native sequence header.')
 
-	planned = []
 	stats = Counter(song.notices)
 	for part, mapping in zip(song.parts, mappings):
 		if mapping is None:
@@ -364,18 +467,12 @@ def convert_midi(song, mappings, mode='split', loop=False, header=0):
 			continue
 		if mapping.instrument not in NAMES or not 0 <= mapping.volume <= 200 or not 0 <= mapping.velocity <= 200 or not -127 <= mapping.pitch_shift <= 127:
 			raise ValueError('Oops. Invalid instrument, volume, pitch shift or velocity.')
-		parts, dropped, shortened = voices(part, mode)
-		if dropped:
-			stats['Chord notes dropped'] += dropped
-		if shortened:
-			stats['Overlapping notes shortened'] += shortened
-		for ns in parts:
-			planned.append((part, mapping, ns))
-		if len(planned) > MAX_TRACKS:
-			raise ValueError(f'Oops. Import requires more than {MAX_TRACKS} native tracks. Skip parts or choose simplify.')
 
-	if not planned:
-		raise ValueError('Oops. Select at least one MIDI part to import.')
+	planned, dropped, shortened = plan_voices(song, mappings, mode)
+	if dropped:
+		stats['Chord notes dropped'] += dropped
+	if shortened:
+		stats['Overlapping notes shortened'] += shortened
 
 	tempos = []
 	for tick, us in sorted(song.tempos.items()):
@@ -387,33 +484,13 @@ def convert_midi(song, mappings, mode='split', loop=False, header=0):
 	data = bytearray(33)
 	data[0] = header
 	note_count = 0
-	for t, (part, mapping, ns) in enumerate(planned):
-		records = [Record(0, bytes((0xc2, 0))), Record(0, bytes((0xc4, mapping.instrument)))]
+	for t, (ch, notes) in enumerate(planned):
+		records = voice_records(song, ch, notes)
 		# write global tempo on the first channel only
 		if t == 0:
-			records.extend(tempos)
+			records = tempos + records
 
-		state = {(0, 0xc6): 100, (0, 0xc7): 64, (0, 0xc8): 127}
-		state.update(song.controls.get(part.channel, {}))
-		previous = {}
-		for (tick, op), value in sorted(state.items()):
-			if op == 0xc6:
-				value = min(127, round(value * mapping.volume / 100))
-			if previous.get(op) != value:
-				records.append(Record(tick, bytes((op, value))))
-				previous[op] = value
-
-		for n in ns:
-			pitch = n.pitch + mapping.pitch_shift
-			if not 0 <= pitch <= 127:
-				raise ValueError(f'Oops. A pitch shift from {part.label} puts a note outside 0-127.')
-			if n.end - n.tick > 65535:
-				raise ValueError(f'Oops. A note from {part.label} is longer than 65,535 frames.')
-			velocity = min(63, max(0 if mapping.velocity == 0 else 1, round(n.velocity * 63 / 127 * mapping.velocity / 100)))
-			records.append(Record(n.tick, bytes((0x80 | velocity,)), pitch, n.end - n.tick))
-			note_count += 1
-
-		# a command at the end belongs before the native end marker
+		note_count += len(notes)
 		if loop:
 			records = [r for r in records if r.tick < song.end]
 		records.sort(key=lambda r: r.tick)

@@ -7,14 +7,14 @@ import tkinter as tk
 from tkinter import ttk, simpledialog, messagebox, filedialog
 
 from instruments import NAMES
-from midi_import import Mapping, convert_midi, voices
+from midi_import import Mapping, convert_midi, channel_requirements
 from tracks import MAX_TRACKS
 
 
 MODES = {
 	'Split chords into separate tracks': 'split',
 	'Require monophonic MIDI': 'strict',
-	'Simplify to one voice per part': 'simplify',
+	'Simplify to one voice per channel': 'simplify',
 }
 
 
@@ -77,21 +77,13 @@ class MidiImportDialog(simpledialog.Dialog):
 		self.replacing = replacing
 		self.mappings = [Mapping(p.instrument, pitch_shift=p.pitch_shift) for p in song.parts]
 
-		# calculate channel counts once for the mapping list
-		self.counts = []
-		for p in song.parts:
-			try:
-				count = len(voices(p, 'split')[0])
-			except ValueError:
-				count = MAX_TRACKS + 1
-			self.counts.append(count)
-
 		super().__init__(parent, 'Import MIDI')
 
 	def body(self, frame):
 		ttk.Label(frame, text=self.filename, font=('TkDefaultFont', 11, 'bold')).pack(anchor='w')
 		bpm = 60000000 / self.song.tempos[0]
-		ttk.Label(frame, text=f'{len(self.song.parts)} MIDI parts | {bpm:.2f} BPM | {self.song.end:,} native ticks | {self.song.ppqn} MIDI PPQN').pack(anchor='w', pady=(2, 8))
+		channels = len({p.channel for p in self.song.parts})
+		ttk.Label(frame, text=f'{channels} MIDI channels | {len(self.song.parts)} instrument mappings | {bpm:.2f} BPM | {self.song.end:,} native ticks').pack(anchor='w', pady=(2, 8))
 		options = ttk.Frame(frame)
 		options.pack(fill='x', pady=(0, 8))
 		ttk.Label(options, text='Polyphony:').pack(side='left')
@@ -104,11 +96,11 @@ class MidiImportDialog(simpledialog.Dialog):
 
 		table = ttk.Frame(frame)
 		table.pack(fill='both', expand=True)
-		columns = ('source', 'midi', 'notes', 'voices', 'instrument', 'volume', 'pitch', 'velocity')
+		columns = ('source', 'midi', 'notes', 'instrument', 'volume', 'pitch', 'velocity')
 		self.tree = ttk.Treeview(table, columns=columns, show='headings', height=11, selectmode='extended')
 		for col, title, width in zip(columns,
-			('MIDI track', 'Ch / Program', 'Notes', 'Voices', 'HFTF instrument', 'Vol %', 'Pitch', 'Vel %'),
-			(150, 105, 55, 60, 170, 55, 55, 55)):
+			('MIDI track', 'Ch / Program', 'Notes', 'HFTF instrument', 'Vol %', 'Pitch', 'Vel %'),
+			(170, 105, 55, 210, 55, 55, 55)):
 			self.tree.heading(col, text=title)
 			self.tree.column(col, width=width, minwidth=40, stretch=col in ('source', 'instrument'), anchor='w' if col in ('source', 'midi', 'instrument') else 'center')
 		scroll = ttk.Scrollbar(table, orient='vertical', command=self.tree.yview)
@@ -134,7 +126,7 @@ class MidiImportDialog(simpledialog.Dialog):
 
 		self.summary = tk.StringVar()
 		ttk.Label(frame, textvariable=self.summary).pack(anchor='w')
-		ttk.Label(frame, text='Double-click a part to edit its instrument, volume, pitch and velocity.', wraplength=720).pack(anchor='w', pady=(4, 0))
+		ttk.Label(frame, text='Parts on the same MIDI channel share tracks using instrument changes. Extra tracks are only needed for overlapping notes. Double-click a part to edit its instrument, volume, pitch and velocity.', wraplength=720).pack(anchor='w', pady=(4, 0))
 		self.update_count()
 		return self.tree
 
@@ -149,27 +141,27 @@ class MidiImportDialog(simpledialog.Dialog):
 		p = self.song.parts[i]
 		m = self.mappings[i]
 		midi = f'{p.channel + 1} / ' + (f'Drum {p.drum}' if p.drum is not None else f'GM {p.program + 1}')
-		count = self.counts[i]
-		self.tree.item(str(i), values=(p.label, midi, len(p.notes),
-			'16+' if count > MAX_TRACKS else count,
+		self.tree.item(str(i), values=(f'{p.track + 1}: {p.label}', midi, len(p.notes),
 			f'{m.instrument:02d} - {NAMES[m.instrument]}' if m else 'Skipped',
 			m.volume if m else '', m.pitch_shift if m else '', m.velocity if m else ''),
 			tags=() if m else ('skip',))
 
 	def update_count(self):
 		mode = MODES[self.mode.get()]
-		enabled = [i for i, m in enumerate(self.mappings) if m is not None]
-		total = len(enabled) if mode == 'simplify' else sum(self.counts[i] for i in enabled)
+		counts = channel_requirements(self.song, self.mappings)
+		total = len(counts) if mode == 'simplify' else sum(counts.values())
+		enabled = sum(m is not None for m in self.mappings)
+		overlaps = [str(ch + 1) for ch, count in counts.items() if count > 1]
+
 		if not enabled:
 			info = 'Select at least one part.'
-		elif mode == 'strict' and any(self.counts[i] > 1 for i in enabled):
-			info = 'Oops. Overlapping notes detected. Choose split or simplify.'
+		elif mode == 'strict' and overlaps:
+			info = 'Oops. Overlapping notes detected on MIDI channels ' + ', '.join(overlaps) + '. Choose split or simplify.'
 		elif total > MAX_TRACKS:
-			info = f'{total}+ tracks needed' if any(self.counts[i] > MAX_TRACKS for i in enabled) and mode != 'simplify' else f'{total} tracks needed'
-			info += f' (max {MAX_TRACKS}). Skip parts or simplify.'
+			info = f'{total} tracks needed (max {MAX_TRACKS}). Skip parts or simplify.'
 		else:
-			info = f'{total}/{MAX_TRACKS} tracks | {len(enabled)} included parts.'
-		if mode == 'simplify':
+			info = f'{total}/{MAX_TRACKS} tracks | {len(counts)} MIDI channels | {enabled} included parts.'
+		if mode == 'simplify' and overlaps:
 			info += ' Chords may lose notes and overlapping notes may be shortened.'
 		self.summary.set(info)
 
