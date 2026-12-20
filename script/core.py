@@ -145,6 +145,31 @@ CTRL_LIMITS = {0xc1: (1, 65535), 0xc2: (0, 0), 0xc3: (-128, 127),
 				0xdd: (-128, 127), 0xe0: (0, 1), 0xe1: (0, 127),
 				0xe2: (0, 127), 0xe7: (-128, 127)}
 CTRL_DEFAULTS = {0xc7: 64, 0xc8: 64, 0xe7: 64}
+# copy sound controls without changing the destination instrument
+COPY_CONTROLS = (0xc3, 0xc5, 0xc6, 0xc7, 0xc8, 0xc9, 0xe1, 0xe2, 0xe7)
+
+
+def copy_note_controls(notes, trace):
+	# save the state at each note and any points within it
+	points = {op: [] for op in COPY_CONTROLS}
+	for tick, event in trace:
+		if event.raw[0] in points:
+			points[event.raw[0]].append((tick, event.raw))
+	point_ticks = {op: [t for t, _ in entries] for op, entries in points.items()}
+	out = []
+	for n in notes:
+		end = n.tick + max(1, n.duration)
+		changes = []
+		for op, entries in points.items():
+			ticks = point_ticks[op]
+			i = bisect_right(ticks, n.tick)
+			j = bisect_left(ticks, end)
+			initial = entries[i - 1][1] if i else bytes((op, CTRL_DEFAULTS.get(op, 0)))
+			changes.append((0, initial))
+			changes.extend((t - n.tick, raw) for t, raw in entries[i:j])
+		out.append(tuple(sorted(changes, key=lambda x: x[0])))
+	return out
+
 
 class Sequence:
 	def __init__(self, data):
@@ -1133,7 +1158,7 @@ class Sequence:
 		rest(terminal - now)
 		return compress_runs(tokens, masks)
 
-	def splice_notes(self, track, remove=(), additions=(), horizon=None):
+	def splice_notes(self, track, remove=(), additions=(), horizon=None, automation=()):
 	
 		"""
         Replace individual occurrences, preserving absolute control times and original loop tail.
@@ -1147,6 +1172,7 @@ class Sequence:
 		
 		remove = set(remove)
 		additions = list(additions)
+		automation = list(automation)
 		if not remove and not additions:
 			return set()
 
@@ -1221,8 +1247,55 @@ class Sequence:
 			elif op >= 192 and not 0xd0 <= op <= 0xdb and op != 0xff:
 				records.append((tick, order, e.raw, None))
 
+		# lay the copied curves over the pasted notes only
+		if automation:
+			if len(automation) != len(additions):
+				raise ValueError('Oops. Clipboard automation does not match notes')
+			splices = sorted((t, t + max(1, d), changes) for (t, p, d, v), changes in zip(additions, automation))
+			for a, b, changes in splices:
+				if b > terminal or any(not 0 <= dt < b - a or len(raw) != 2 or raw[0] not in COPY_CONTROLS for dt, raw in changes):
+					raise ValueError('Oops. Copied controller outside editable note')
+				if any(n.tick < b and n.tick + max(1, n.duration) > a for n in retained):
+					raise ValueError('Oops. Copied effects overlap another note')
+
+			# use original values to restore the destination after each note
+			points = {op: [] for op in COPY_CONTROLS}
+			for tick, event in trace:
+				if event.raw[0] in points:
+					points[event.raw[0]].append((tick, event.raw))
+			point_ticks = {op: [t for t, _ in items] for op, items in points.items()}
+			starts = [a for a, _, _ in splices]
+			filtered = []
+			for tick, order, raw, new in records:
+				i = bisect_right(starts, tick) - 1
+				if i >= 0 and tick < splices[i][1] and raw[0] in COPY_CONTROLS:
+					removed_ids.add(order)
+				else:
+					filtered.append((tick, order, raw, new))
+			records = filtered
+			state = {}
+			previous_end = None
+			for k, (a, b, changes) in enumerate(splices):
+				if previous_end != a:
+					for op in COPY_CONTROLS:
+						i = bisect_left(point_ticks[op], a)
+						state[op] = points[op][i - 1][1] if i else bytes((op, CTRL_DEFAULTS.get(op, 0)))
+				for dt, raw in changes:
+					if dt or state[raw[0]] != raw:
+						records.append((a + dt, len(trace), raw, None))
+					state[raw[0]] = raw
+				previous_end = b
+				if k + 1 < len(splices) and splices[k + 1][0] == b:
+					continue
+				for op in COPY_CONTROLS:
+					i = bisect_left(point_ticks[op], b)
+					restore = points[op][i - 1][1] if i else bytes((op, CTRL_DEFAULTS.get(op, 0)))
+					if state[op] != restore and (b < terminal or tail):
+						# before any existing command at the next onset
+						records.append((b, -1, restore, None))
+
 		for i, (t, p, d, v) in enumerate(additions):
-			records.append((t, len(trace) + i, b'', (p, d, v)))
+			records.append((t, len(trace) + 1 + i, b'', (p, d, v)))
 		records.sort(key=lambda x: x[:2])
 		out = []
 		now = 0
@@ -1283,7 +1356,7 @@ class Sequence:
 		options = {compress_runs(out) + suffix}
 
 		try:
-			reused = self.pack_splice(
+			reused = None if automation else self.pack_splice(
 				trace,
 				packed_records,
 				removed_ids,
@@ -1291,7 +1364,7 @@ class Sequence:
 				terminal,
 			)
 
-			if reused is not None:
+			if reused is not None and not automation:
 				options.add(reused + suffix)
 		except (ValueError, IndexError, struct.error):
 			pass
@@ -1307,6 +1380,13 @@ class Sequence:
 		def controls(trace):
 			return [(t, e.raw) for t, e in trace if t < limit and e.raw[0] >= 192 and not 0xd0 <= e.raw[0] <= 0xdb and e.raw[0] != 0xff]
 
+		expected_controls = controls(old_trace)
+		if automation:
+			# verify the exact new prefix and keep the old loop tail
+			expected_controls = [(t, raw) for t, _, raw in packed_records
+				if t < limit and raw[0] >= 192 and not 0xd0 <= raw[0] <= 0xdb and raw[0] != 0xff]
+			if tail:
+				expected_controls += [(t, raw) for t, raw in controls(old_trace) if t >= terminal]
 		error = None
 		for out in sorted(options, key=len):
 			try:
@@ -1323,7 +1403,7 @@ class Sequence:
 				new_all, new_trace = candidate.timeline(track, until_tick=limit)
 				if [sig(n) for n in new_all if n.tick < limit] != expected + old_suffix:
 					raise ValueError('Oops. Note splice changed unrelated notes or loop state')
-				if controls(old_trace) != controls(new_trace):
+				if expected_controls != controls(new_trace):
 					raise ValueError('Oops. Note splice changed control timing')
 
 				self.data = candidate.data

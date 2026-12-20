@@ -14,13 +14,15 @@ import os
 import time
 import tempfile
 
-from core import Sequence, ctrl_segments, CTRL_LIMITS, CTRL_DEFAULTS, NAMES
+from core import Sequence, ctrl_segments, CTRL_LIMITS, CTRL_DEFAULTS, NAMES, copy_note_controls
 from instruments import CATALOG, name as inst_name, sections as inst_sections
 from romtool import Rom, MUSIC_IDS, check_sequence, CLEAN_CLONE_SHA
 from safety import validate, synchronize
 from tuning import fix_sf2
 from soundfont import read_hftf_soundfont, InvalidHFTFSoundFont
 from tracks import MAX_TRACKS, arrange_tracks
+from midi_import import read_midi
+from midi_dialog import MidiImportDialog
 from structure import (
 	layout as song_layout,
 	restructure,
@@ -48,10 +50,12 @@ PROJECT_DIR = Path(__file__).resolve().parent.parent
 SAVE_DIR = PROJECT_DIR / "save"
 SONGS_DIR = PROJECT_DIR / "songs"
 SEQ_TYPES = [('Raw CPS-3 Sequence (.seq)', '*.seq')]
+MIDI_TYPES = [('MIDI files', '*.mid *.midi'), ('All files', '*.*')]
 DIALOG_DEFAULTS = {
 	'load_rom': PROJECT_DIR,
 	'load_soundfont': PROJECT_DIR,
 	'load_sequence': SONGS_DIR,
+	'import_midi': SONGS_DIR,
 	'save_sequence': SONGS_DIR,
 	'export_rom': PROJECT_DIR,
 	'export_donor': PROJECT_DIR,
@@ -176,6 +180,7 @@ class Editor:
 		self.follow = tk.BooleanVar(value=settings.get('follow_cursor', True) is not False)
 		self.looping = tk.BooleanVar(value=settings.get('loop_playback', True) is not False)
 		self.load_latest = tk.BooleanVar(value=settings.get('load_latest_saved_rom', True) is not False)
+		self.gray_ghosts = tk.BooleanVar(value=settings.get('gray_ghost_notes', True) is not False)
 		paths = self.read_library()
 		self.manual_rom_path = paths.get('rom')
 		self.latest_rom_path = paths.get('latest_export_rom')
@@ -189,6 +194,7 @@ class Editor:
 
 		self.mode = tk.StringVar(value="Selection Mode")
 		self.clip_notes = []
+		self.clip_controls = []
 		self.scrub = None
 		self.background = None
 		self.right_action = None
@@ -248,6 +254,7 @@ class Editor:
 			('Export ROM (Ctrl+S)', self.export_rom),
 			('Save Sequence', self.save),
 			('Load Sequence', self.load_song),
+			('Import MIDI...', self.import_midi),
 			('Load Soundfont', self.load_soundfont),
 		]:
 			self.file_menu.add_command(
@@ -266,9 +273,10 @@ class Editor:
 		self.edit_menu.add_separator()
 
 		for name, cmd in [
-			('Copy (Ctrl+C)', self.copy),
+			('Copy Notes + Effects (Ctrl+C)', self.copy),
+			('Copy Notes Only', lambda: self.copy(with_effects=False)),
 			('Paste (Ctrl+V)', self.paste),
-			('Cut (Ctrl+X)', self.cut),
+			('Remove Selected Notes (Ctrl+X)', self.cut),
 			('Undo (Ctrl+Z)', self.undo),
 			('Redo (Ctrl+Y)', self.redo),
 		]:
@@ -278,6 +286,7 @@ class Editor:
 			)
 
 		self.edit_menu.add_separator()
+		self.edit_menu.add_checkbutton(label='Gray Ghost Notes', variable=self.gray_ghosts, command=self.toggle_ghosts)
 		self.edit_menu.add_command(
 			label='Clear Song',
 			command=lambda: (self.safe(self.clear_song), self.canvas.focus_set()),
@@ -343,7 +352,7 @@ class Editor:
 		self.duration_snap = ttk.Combobox(snapbar, values=list(NOTE_STEPS), state='readonly', width=22)
 		self.duration_snap.set('1/8')
 		self.duration_snap.pack(side='left', padx=6)
-		self.duration_snap.bind('<<ComboboxSelected>>', lambda e: self.canvas.focus_set())
+		self.duration_snap.bind('<<ComboboxSelected>>', self.snap_changed)
 
 		ttk.Label(snapbar, text='Instrument').pack(side='left', padx=(3, 0))
 		self.instrument = ttk.Combobox(snapbar, state='disabled', width=30)
@@ -369,7 +378,8 @@ class Editor:
 
 		trackbar = ttk.Frame(root)
 		trackbar.pack(fill='x', padx=10, pady=(5, 0))
-		ttk.Label(trackbar, text='Tracks').pack(side='left', padx=(0, 6))
+		self.track_count = ttk.Label(trackbar, text=f'Tracks (0/{MAX_TRACKS})')
+		self.track_count.pack(side='left', padx=(0, 6))
 		self.track_strip = tk.Canvas(trackbar, height=30, highlightthickness=0,
 									bg='#18212c', takefocus=False)
 		self.track_strip.pack(side='left', fill='x', expand=True)
@@ -516,6 +526,15 @@ class Editor:
 		self.canvas.bind('<Control-MouseWheel>', self.zoom)
 		self.canvas.bind('<Control-Button-4>', self.zoom)
 		self.canvas.bind('<Control-Button-5>', self.zoom)
+		self.canvas.bind('<Control-Up>', lambda e: self.octave_key(1))
+		self.canvas.bind('<Control-Down>', lambda e: self.octave_key(-1))
+		for suffix in ('MouseWheel', 'Button-4', 'Button-5'):
+			self.canvas.bind(f'<Shift-{suffix}>', self.tick_wheel)
+			self.canvas.bind(f'<Control-Alt-{suffix}>', self.velocity_wheel)
+			self.vel_canvas.bind(f'<Control-Alt-{suffix}>', self.velocity_wheel)
+		self.canvas.bind('<Motion>', self.snap_hover)
+		self.canvas.bind('<Leave>', lambda e: self.canvas.delete('snap_preview'))
+		self.canvas.bind('<Configure>', lambda e: self.draw_snap_grid())
 
 		transport_bar = ttk.Frame(root)
 		transport_bar.pack(fill='x', padx=8, pady=(0, 2))
@@ -1072,6 +1091,7 @@ class Editor:
 	def draw_track_strip(self):
 		c = self.track_strip
 		c.delete('all')
+		self.track_count.configure(text=f'Tracks ({len(self.seq.pointers) if self.seq else 0}/{MAX_TRACKS})')
 		if not self.seq:
 			c.create_text(8, 15, text='No sequence loaded', fill='#a0aab7', anchor='w')
 			return
@@ -1506,19 +1526,24 @@ class Editor:
             Click a track number to select it. Drag to reorder.
             Right-click a track to insert after it or remove it (1–16 tracks).
             Ctrl+A: select current track
-            Ctrl+C: copy selection
+            Ctrl+C: copy selection with effects (Edit has Copy Notes Only)
             Ctrl+V: paste selection
             Ctrl+Z: undo action
             Ctrl+Y: redo action
-            Ctrl+X: remove selection
+            Ctrl+X: remove selection without replacing the clipboard
             Ctrl+S: export ROM
             Ctrl+L: load ROM
+            File > Import MIDI: convert MIDI to editable CPS-3 tracks
             Ctrl+Wheel: zoom in/out
+            Shift+Wheel: move selected notes by one tick
+            Ctrl+Alt+Wheel: adjust selected note velocity by one
+            Ctrl+Up / Down: transpose selected notes by an octave
             
             Up / Down: move note by 1 semitone
             Left / Right: move notes by snap increment
 
-            Drag a note by its edges to change its duration.
+            Drag the right edge of a selected note to resize the whole selection.
+            Right-click a selected note or controller point to remove the group.
             Drag a note by its body horizontally to change its position.
             Drag a note by its body vertically to change its pitch.
 
@@ -1721,6 +1746,7 @@ class Editor:
 			'follow_cursor': bool(self.follow.get()),
 			'loop_playback': bool(self.looping.get()),
 			'load_latest_saved_rom': bool(self.load_latest.get()),
+			'gray_ghost_notes': bool(self.gray_ghosts.get()),
 			'sf2': self.portable_path(self.lib_sf if self.lib_sf is not None else self.read_library().get('sf2')),
 			'dialog_dirs': {key: self.portable_path(value) for key, value in self.dialog_dirs.items()}}
 			
@@ -1838,7 +1864,7 @@ class Editor:
 		self.redo_stack = []
 		self.hist_limits = {}
 		self.track_history_states = {}
-		self.clip_notes = []
+		# keep the clipboard across songs and tracks
 		self.track_ends = preview_ends(s)
 		self.track['values'] = list(s.pointers)
 		self.track.current(0)
@@ -1873,6 +1899,50 @@ class Editor:
 		self.install_seq(s, p, self.rom_song)
 		self.remember_dir('load_sequence', p)
 		return True
+
+	def import_midi(self):
+		if self.is_playing():
+			messagebox.showinfo('Import MIDI', 'Stop playback before importing a MIDI.', parent=self.root)
+			return
+		path = self.choose_file('import_midi', title='Import standard MIDI', filetypes=MIDI_TYPES)
+		if not path:
+			return
+
+		midi = read_midi(path)
+		header = self.seq.data[0] if self.seq is not None else 0
+		result = MidiImportDialog(self.root, midi, Path(path).name, header, self.seq is not None).result
+		if result is None:
+			return
+
+		candidate, count, stats = result
+		ends = preview_ends(candidate)
+		if self.seq is None:
+			self.install_seq(candidate, path)
+			# converted MIDI hasnt been saved as a sequence yet
+			self.saved_bytes = b''
+			self.update_title()
+		else:
+			old = self.seq.bytes()
+			mixer_open = self.mixer_window is not None
+			self.track_history_states[old] = (int(self.track.get()), set(self.muted))
+			self.close_mixer()
+			self.seq = candidate
+			self.record_edit(old)
+			self.track_ends = ends
+			self.muted.clear()
+			self.vol_refs.clear()
+			self.track['values'] = list(candidate.pointers)
+			self.track.current(0)
+			self.track_history_states[candidate.bytes()] = (1, set())
+			self.set_metro(False)
+			self.playhead = 0.
+			self.refresh(reset_view=True)
+			if mixer_open:
+				self.mixer()
+
+		self.remember_dir('import_midi', path)
+		self.status.set(f'MIDI imported: {count:,} notes | {len(candidate.pointers)} tracks | {len(candidate.data):,} native bytes')
+		self.canvas.focus_set()
 
 	def export_rom(self):
 		if not self.seq:
@@ -2440,6 +2510,7 @@ class Editor:
 		self.playhead = min(self.playhead, self.song_end)
 		c.delete('all')
 		self.note_items = {}
+		self.note_edges = {}
 		self.item_indices = {}
 		self.roll_items = {}
 		self.marker_labels = []
@@ -2469,13 +2540,15 @@ class Editor:
 				tags=('roll_dark' if p % 12 in (1, 3, 6, 8, 10) else 'roll_light',),
 			)
 
-		for t in range(self.beat_origin, end + BEAT_TICKS * 4, BEAT_TICKS):
+		for t in range(self.beat_origin % BEAT_TICKS, end + BEAT_TICKS * 4, BEAT_TICKS):
 			c.create_line(
 				65 + t * scale,
 				0,
 				65 + t * scale,
 				(hi - lo + 1) * h,
-				fill='#7f7f7f' if (t - self.beat_origin) % (BEAT_TICKS * 4) == 0 else '#a8a8a8',
+				fill='#d0d0d0' if (t - self.beat_origin) % (BEAT_TICKS * 4) == 0 else '#858585',
+				width=2 if (t - self.beat_origin) % (BEAT_TICKS * 4) == 0 else 1,
+				tags='roll_grid',
 			)
 			
 		# draw the active track on top
@@ -2484,12 +2557,13 @@ class Editor:
 			editable = n.track == active
 			x1 = 65 + n.tick * scale
 			x2 = 65 + n.tick * scale + display_width(n.duration, scale)
-			fill = self.track_fill(n.track, editable)
-			accent = self.track_fill(n.track, True)
+			ghost = not editable and self.gray_ghosts.get()
+			fill = '#777777' if ghost else self.track_fill(n.track, editable)
+			accent = '#999999' if ghost else self.track_fill(n.track, True)
 			outline = '#e4fff9' if editable and indices[id(n)] == sel_idx else '#17282b'
 
 			item = c.create_rectangle(x1, y + 2, x2, y + h - 2, fill=fill, outline=outline)
-			c.create_line(x2, y + 2, x2, y + h - 2, fill='#ffffff' if editable else accent, width=2)
+			self.note_edges[item] = c.create_line(x2, y + 2, x2, y + h - 2, fill='#ffffff' if editable else accent, width=2)
 			self.roll_items[item] = n
 			if editable:
 				self.note_items[item] = n
@@ -2526,6 +2600,7 @@ class Editor:
 			c.xview_moveto(xv)
 			c.yview_moveto(yv)
 
+		self.draw_snap_grid()
 		self.draw_inst_marks()
 		self.draw_tempo_marks(timelines)
 		self.draw_transport()
@@ -2599,6 +2674,82 @@ class Editor:
 			self.cancel_audition()
 			self.set_selection(range(len(self.notes)))
 		return 'break'
+
+	def toggle_ghosts(self):
+		self.save_settings()
+		if self.seq:
+			running = self.is_playing()
+			self.refresh(selection=set(self.selection), keep_play=running)
+			if running:
+				self.play(resume=True)
+
+	def wheel_direction(self, e):
+		return 1 if getattr(e, 'delta', 0) > 0 or getattr(e, 'num', 0) == 4 else -1
+
+	def tick_wheel(self, e):
+		if self.seq and self.selection and not self.is_playing() and not self.drag and not self.box:
+			self.move_selection(self.time_delta(self.wheel_direction(e), step=1))
+		return 'break'
+
+	def velocity_wheel(self, e):
+		if self.seq and self.selection and not self.is_playing() and not self.drag and not self.box and not self.vel_drag and not self.bend_drag:
+			direction = self.wheel_direction(e)
+			self.commit({i: {'velocity': self.vel_value(i) + direction} for i in self.selection if 0 <= self.vel_value(i) + direction <= 63})
+		return 'break'
+
+	def octave_key(self, direction):
+		if self.seq and self.selection and self.pitch_delta(direction * 12) == direction * 12:
+			return self.transpose(direction * 12)
+		return 'break'
+
+	def snap_changed(self, e=None):
+		self.canvas.delete('snap_preview')
+		self.draw_snap_grid()
+		self.canvas.focus_set()
+
+	def draw_snap_grid(self):
+		if not self.seq or not hasattr(self, 'hi'):
+			return
+		c = self.canvas
+		c.delete('snap_grid')
+		if not c.find_withtag('roll_grid'):
+			return
+		step = NOTE_STEPS[self.duration_snap.get()]
+		# skip tiny divisions until zoomed in
+		if step * self.scale < 5:
+			return
+		lo = max(0, (c.canvasx(0) - 65) / self.scale)
+		hi = min(max(self.song_end, 192), (c.canvasx(c.winfo_width()) - 65) / self.scale + step)
+		first = self.beat_origin + math.ceil((lo - self.beat_origin) / step) * step
+		for tick in range(first, int(hi) + 1, step):
+			if (tick - self.beat_origin) % BEAT_TICKS:
+				x = 65 + tick * self.scale
+				c.create_line(x, 0, x, 128 * self.row_height, fill='#707070', tags='snap_grid')
+		c.tag_lower('snap_grid', 'roll_grid')
+
+	def snap_hover(self, e):
+		c = self.canvas
+		c.delete('snap_preview')
+		if not self.seq or self.is_playing() or self.drag or self.box or self.pan or self.mode.get() != 'Edit Mode' or e.x < 65 or self.hit(e):
+			return
+		step = NOTE_STEPS[self.duration_snap.get()]
+		tick = self.snap_note_tick(c.canvasx(e.x))
+		y = int(c.canvasy(e.y) // self.row_height) * self.row_height
+		x = 65 + tick * self.scale
+		c.create_rectangle(x, y + 2, x + display_width(step, self.scale), y + self.row_height - 2,
+			outline=self.track_fill(int(self.track.get()), True), dash=(3, 2), width=2, tags='snap_preview')
+		c.tag_raise('pitch_gutter')
+
+	def snap_note_tick(self, x):
+		step = NOTE_STEPS[self.duration_snap.get()]
+		return max(0, self.beat_origin + round(((x - 65) / self.scale - self.beat_origin) / step) * step)
+
+	def show_snap_line(self, tick):
+		c = self.canvas
+		c.delete('snap_preview')
+		x = 65 + tick * self.scale
+		c.create_line(x, 0, x, 128 * self.row_height, fill='#fff5b0', dash=(3, 3), tags='snap_preview')
+		c.tag_raise('pitch_gutter')
 
 	def commit(self, edits):
 		if self.is_playing():
@@ -2727,6 +2878,7 @@ class Editor:
 		return '#2e343e' if self.mode.get() == 'Edit Mode' else '#303030'
 
 	def update_mode_bg(self):
+		self.canvas.delete('snap_preview')
 		self.canvas.configure(bg='#182635' if self.mode.get() == 'Edit Mode' else '#18212c')
 		self.canvas.itemconfigure('roll_dark', fill=self.roll_color(1))
 		self.canvas.itemconfigure('roll_light', fill=self.roll_color(0))
@@ -2753,7 +2905,7 @@ class Editor:
 
 		return t
 
-	def apply_splice(self, remove=(), additions=()):
+	def apply_splice(self, remove=(), additions=(), automation=()):
 		if self.is_playing():
 			return False
 		old = self.seq.bytes()
@@ -2761,7 +2913,11 @@ class Editor:
 		h = self.track_ends.get(t)
 
 		try:
-			selected = self.seq.splice_notes(t, remove, additions, h)
+			candidate = Sequence(old)
+			selected = candidate.splice_notes(t, remove, additions, h, automation)
+			if automation:
+				validate(candidate.bytes()).require()
+			self.seq = candidate
 		except ValueError as exc:
 			self.status.set(str(exc))
 			return False
@@ -2778,7 +2934,7 @@ class Editor:
 			self.apply_splice(self.selection)
 		return 'break'
 
-	def copy(self, e=None):
+	def copy(self, e=None, with_effects=True):
 		if self.seq and self.selection:
 			notes = [self.notes[i] for i in sorted(self.selection)]
 			origin = notes[0].tick
@@ -2788,7 +2944,8 @@ class Editor:
 				n.duration,
 				self.seq.event(n.offset).raw[0] & 63,
 			) for n in notes]
-			self.status.set(f'Copied {len(notes)} notes')
+			self.clip_controls = copy_note_controls(notes, self.events) if with_effects else []
+			self.status.set(f'Copied {len(notes)} notes' + (' with effects' if with_effects else ''))
 
 		return 'break'
 
@@ -2796,7 +2953,6 @@ class Editor:
 		if self.is_playing():
 			return 'break'
 		if self.selection:
-			self.copy()
 			self.delete_selected()
 
 		return 'break'
@@ -2806,7 +2962,7 @@ class Editor:
 			return 'break'
 		if self.seq and self.clip_notes:
 			t = round(self.playhead)
-			self.apply_splice(additions=[(t + dt, p, d, v) for dt, p, d, v in self.clip_notes])
+			self.apply_splice(additions=[(t + dt, p, d, v) for dt, p, d, v in self.clip_notes], automation=self.clip_controls)
 
 		return 'break'
 
@@ -2814,7 +2970,7 @@ class Editor:
 		if self.is_playing():
 			return None
 		step = NOTE_STEPS[self.duration_snap.get()]
-		tick = max(0, self.beat_origin + round(((x - 65) / self.scale - self.beat_origin) / step) * step)
+		tick = self.snap_note_tick(x)
 		pitch = self.hi - int(y // self.row_height)
 		if not 0 <= pitch <= 127:
 			return
@@ -2851,12 +3007,13 @@ class Editor:
 		self.right_action = None
 		self.pan_end()
 		if action and action[0] in self.selection and max(abs(e.x - action[1]), abs(e.y - action[2])) < 3:
-			self.apply_splice({action[0]})
+			self.apply_splice(set(self.selection))
 
 	def pick(self, e):
 		if not self.seq:
 			return
 		self.canvas.focus_set()
+		self.canvas.delete('snap_preview')
 		self.drag = None
 		self.pan_end()
 		self.skip_release = False
@@ -2927,7 +3084,7 @@ class Editor:
 		edge = min(5, (x2 - x1) / 3)
 		mode = 'start' if x <= x1 + edge else 'length' if x >= x2 - edge else 'body'
 
-		if mode != 'body':
+		if mode == 'start':
 			self.set_selection({index})
 		self.drag = {
 			'index': index,
@@ -2938,12 +3095,13 @@ class Editor:
 			'mode': mode,
 			'duration': n.duration,
 			'coords': {it: self.canvas.coords(it) for it, i in self.item_indices.items() if i in self.selection},
+			'durations': {},
 		}
 
-	def time_delta(self, delta, magnetic=False):
+	def time_delta(self, delta, magnetic=False, step=None):
 		if not self.selection or not delta:
 			return 0
-		step = NOTE_STEPS[self.duration_snap.get()]
+		step = step or NOTE_STEPS[self.duration_snap.get()]
 		target = round(delta / step) * step
 		low = -min(self.notes[i].tick for i in self.selection)
 		high = 10 ** 9
@@ -3018,9 +3176,22 @@ class Editor:
 				d['duration'],
 				(x - d['x']) / self.scale,
 			) - d['duration'] if abs(x - d['x']) >= 3 else 0
-			x1, y1, x2, y2 = d['coords'][d['item']]
-			self.canvas.coords(d['item'], x1, y1, x1 + display_width(d['duration'] + delta, self.scale), y2)
-			self.status.set(f"Duration: {d['duration']+delta} ticks")
+			if len(d['coords']) > 1 and abs(x - d['x']) >= 3:
+				step = NOTE_STEPS[self.duration_snap.get()]
+				raw_delta = (x - d['x']) / self.scale
+				delta = math.floor(abs(raw_delta) / step + .5) * step * (1 if raw_delta > 0 else -1)
+			d['durations'] = {}
+			for it, (x1, y1, x2, y2) in d['coords'].items():
+				i = self.item_indices[it]
+				n = self.notes[i]
+				limit = min(self.next_onsets.get(i, n.tick + 65535), self.track_ends.get(int(self.track.get())) or self.song_end) - n.tick
+				duration = max(1, min(65535, limit, n.duration + delta)) if delta else n.duration
+				if (delta > 0 and duration < n.duration) or (delta < 0 and duration > n.duration):
+					duration = n.duration
+				d['durations'][i] = duration
+				self.canvas.coords(it, x1, y1, x1 + display_width(duration, self.scale), y2)
+			self.show_snap_line(self.notes[d['index']].tick + d['durations'][d['index']])
+			self.status.set(f"Duration: {d['durations'][d['index']]} ticks ({len(d['durations'])} selected)")
 		elif d['mode'] == 'start':
 			n = self.notes[d['index']]
 			delta = self.dragged_start(
@@ -3029,11 +3200,13 @@ class Editor:
 			) - n.tick if abs(x - d['x']) >= 3 else 0
 			x1, y1, x2, y2 = d['coords'][d['item']]
 			self.canvas.coords(d['item'], x1 + delta * self.scale, y1, x2, y2)
+			self.show_snap_line(n.tick + delta)
 			self.status.set(f"Duration: {d['duration']-delta} ticks")
 		elif d['mode'] == 'time':
 			delta = self.time_delta((x - d['x']) / self.scale, magnetic=True)
 			for it, (x1, y1, x2, y2) in d['coords'].items():
 				self.canvas.coords(it, x1 + delta * self.scale, y1, x2 + delta * self.scale, y2)
+			self.show_snap_line(self.notes[d['index']].tick + delta)
 			self.status.set(f'{delta:+d} ticks')
 		else:
 			delta = self.pitch_delta(round((d['y'] - y) / self.row_height)) if d['mode'] == 'pitch' else 0
@@ -3042,6 +3215,10 @@ class Editor:
 
 		if d['mode'] == 'pitch' and delta != d['target'] and len(self.selection) == 1:
 			self.audition(pitch=self.notes[d['index']].pitch + delta)
+		# keep the resize handles attached while dragging
+		for it in d['coords']:
+			x1, y1, x2, y2 = self.canvas.coords(it)
+			self.canvas.coords(self.note_edges[it], x2, y1, x2, y2)
 		d['target'] = delta
 
 	def drag_release(self, e):
@@ -3084,18 +3261,19 @@ class Editor:
 		self.drag_motion(e)
 		d = self.drag
 		self.drag = None
+		self.canvas.delete('snap_preview')
 		delta = d['target']
 
 		if not delta:
 			if d['mode'] == 'body' or (d['mode'] in ('length', 'start') and abs(self.canvas.canvasx(e.x) - d['x']) < 3):
-				self.set_selection({d['index']})
+				self.set_selection(self.selection)
 				self.seek(self.tick_at(e))
 				self.audition()
 
 			return
 
 		if d['mode'] == 'length':
-			self.commit({d['index']: {'duration': d['duration'] + delta}})
+			self.commit({i: {'duration': v} for i, v in d['durations'].items() if v != self.notes[i].duration})
 		elif d['mode'] == 'start':
 			n = self.notes[d['index']]
 			add = [(n.tick + delta, n.pitch, n.duration - delta, self.seq.event(n.offset).raw[0] & 63)]
@@ -4099,9 +4277,28 @@ class Editor:
 			return
 		p = self.bend_hit(e)
 		if p:
-			self.bend_pick = None
-			self.bend_sel.clear()
-			self.safe(lambda: self.apply_bend(p[0], p[1], None))
+			ticks = set(self.bend_sel) if p[0] in self.bend_sel else {p[0]}
+			self.safe(lambda: self.delete_bend_group(ticks))
+
+	def delete_bend_group(self, ticks):
+		# delete real points only and keep one undo for the group
+		if self.is_playing() or not self.seq:
+			return
+		old = self.seq.bytes()
+		track = int(self.track.get())
+		opcode = self.ctrl_op()
+		offsets = {o for t, o, _ in self.bend_points() if t in ticks}
+		if not offsets:
+			return
+		candidate = Sequence(old)
+		for offset in sorted(offsets, reverse=True):
+			candidate.edit_ctrl(track, 0, offset, None, opcode)
+		validate(candidate.bytes()).require()
+		self.seq = candidate
+		self.record_edit(old)
+		cursor = self.playhead
+		self.refresh(selection=set(self.selection), keep_play=True)
+		self.seek(cursor)
 
 	def apply_bend(self, tick, offset, value):
 		old = self.seq.bytes()
@@ -4434,6 +4631,7 @@ class Editor:
 	# ----------------------------------------------------
 	def scroll_x(self, sb, a, b):
 		sb.set(a, b)
+		self.draw_snap_grid()
 		self.pos_pitch_labels()
 		self.draw_vel()
 
